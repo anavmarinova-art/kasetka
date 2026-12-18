@@ -43,8 +43,10 @@ data class Tape(
     /** Where to pick up again: song number in the tape and seconds into it. */
     val resumeIndex: Int = 0,
     val resumeTime: Float = 0f,
+    /** Song files from the phone (AI songs etc.) — a tape that plays from storage instead of YouTube. */
+    val songs: List<LocalSong>? = null,
 ) {
-    val trackCount: Int? get() = count ?: videos?.size
+    val trackCount: Int? get() = count ?: videos?.size ?: songs?.size
 
     /** Link that YouTube Music opens and starts playing. Playlists resume at the last song heard. */
     /** False when YouTube Music can only show the playlist page (e.g. Liked Music) and the user taps play there. */
@@ -60,7 +62,7 @@ data class Tape(
     fun coverUrl(): String? = cover
         ?: (lastVideo ?: firstVideo ?: video ?: videos?.firstOrNull())?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
 
-    fun sameSource(o: Tape) = list == o.list && video == o.video && videos == o.videos
+    fun sameSource(o: Tape) = list == o.list && video == o.video && videos == o.videos && songs == o.songs
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("name", name)
@@ -72,6 +74,8 @@ data class Tape(
         if (count != null) put("count", count)
         putOpt("firstVideo", firstVideo)
         put("resumeIndex", resumeIndex); put("resumeTime", resumeTime.toDouble())
+        if (songs != null) put("songs", JSONArray(songs.map {
+            JSONObject().put("file", it.file).put("title", it.title).put("artist", it.artist) }))
     }
 
     companion object {
@@ -80,7 +84,10 @@ data class Tape(
             val video = o.str("video")
             val videos = o.optJSONArray("videos")?.let { a -> (0 until a.length()).map { a.getString(it) } }
                 ?.takeIf { it.isNotEmpty() }
-            if (list == null && video == null && videos == null) return null
+            val songs = o.optJSONArray("songs")?.let { a -> (0 until a.length()).mapNotNull { i ->
+                a.optJSONObject(i)?.let { j -> LocalSong(j.optString("file"), j.optString("title"), j.optString("artist")) } } }
+                ?.takeIf { it.isNotEmpty() }
+            if (list == null && video == null && videos == null && songs == null) return null
             val color = if (o.has("colorInt")) o.getInt("colorInt") else try {
                 android.graphics.Color.parseColor(o.optString("color"))
             } catch (e: Exception) { PALETTE[0] }
@@ -96,6 +103,7 @@ data class Tape(
                 firstVideo = o.str("firstVideo"),
                 resumeIndex = o.optInt("resumeIndex", 0),
                 resumeTime = o.optDouble("resumeTime", 0.0).toFloat(),
+                songs = songs,
             )
         }
     }
@@ -117,6 +125,8 @@ data class Settings(
     val showPlayer: Boolean = false,
     /** When a tape ends, the next tape on the shelf starts by itself. */
     val autoNext: Boolean = true,
+    /** Repeat the current song over and over. */
+    val repeatOne: Boolean = false,
 ) {
     fun toJson() = JSONObject().apply {
         put("theme", theme); put("whimsy", whimsy); put("skin", skin)
@@ -125,6 +135,7 @@ data class Settings(
         put("hiss", hiss); put("clicks", clicks); put("haptics", haptics); put("stars", stars)
         put("showPlayer", showPlayer)
         put("autoNext", autoNext)
+        put("repeatOne", repeatOne)
     }
 
     companion object {
@@ -145,6 +156,7 @@ data class Settings(
                 stars = o.optBoolean("stars", d.stars),
                 showPlayer = o.optBoolean("showPlayer", d.showPlayer),
                 autoNext = o.optBoolean("autoNext", d.autoNext),
+                repeatOne = o.optBoolean("repeatOne", d.repeatOne),
             )
         }
     }
@@ -189,9 +201,13 @@ object Store {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val pendingShare = MutableStateFlow<String?>(null)
     val pendingPlay = MutableStateFlow<String?>(null)
+    /** Audio files shared into Kasetka from another app, waiting to become a tape. */
+    val pendingAudio = MutableStateFlow<List<Uri>?>(null)
+    private var appCtx: Context? = null
 
     fun init(ctx: Context) {
         if (prefs != null) return
+        appCtx = ctx.applicationContext
         val p = ctx.applicationContext.getSharedPreferences("kasetka", Context.MODE_PRIVATE)
         prefs = p
         tapes.value = parseTapes(p.getString("tapes", "[]"))
@@ -262,6 +278,7 @@ object Store {
     fun add(t: Tape) = setTapes(listOf(t) + tapes.value)
     fun update(id: String, f: (Tape) -> Tape) = setTapes(tapes.value.map { if (it.id == id) f(it) else it })
     fun remove(id: String) {
+        tape(id)?.let { t -> appCtx?.let { LocalSongs.delete(it, t) } }
         if (insertedId.value == id) insertedId.value = null
         if (activeTapeId.value == id) activeTapeId.value = null
         setTapes(tapes.value.filter { it.id != id })

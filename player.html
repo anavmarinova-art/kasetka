@@ -17,12 +17,12 @@ try {
 } catch (_) {}
 const A = window.Android || { onState(){}, onQueue(){}, onReady(){}, onError(){}, onEnded(){} };
 let p = null, apiReady = false, ready = false, wantPlay = false, lastIds = '', want = null, watchdog = null;
-let jumpTo = 0, seekAfter = 0, current = null, blockedRun = 0;
+let jumpTo = 0, seekAfter = 0, current = null, blockedRun = 0, repeatOne = false;
 
 // A brand-new YouTube player for every tape, with the playlist given the standard embed way
 // (playlist inside the player settings). Loading playlists into an existing player fails with error 2.
 function create(t) {
-  ready = false; current = t; blockedRun = 0;
+  ready = false; current = t; blockedRun = 0; repeatOne = !!t.repeat;
   if (p) { try { p.destroy(); } catch (_) {} p = null; }
   document.body.innerHTML = '<div id="yt"></div>';
   clearTimeout(watchdog);
@@ -53,6 +53,11 @@ function create(t) {
       console.log('state ' + e.data + ' video ' + v + ' songs ' + n);
       if (e.data === 1) blockedRun = 0;
       if (e.data === 1 && seekAfter > 0) { const s = seekAfter; seekAfter = 0; p.seekTo(s, true); }
+      if (e.data === 0 && repeatOne) {
+        // Repeat one: play the same song again instead of moving on
+        try { const l = p.getPlaylist(); if (l && l.length) p.playVideoAt(p.getPlaylistIndex()); else { p.seekTo(0, true); p.playVideo(); } } catch (_) {}
+        push(); return;
+      }
       if (e.data === 0) {
         let l = null, i = 0;
         try { l = p.getPlaylist(); i = p.getPlaylistIndex(); } catch (_) {}
@@ -111,6 +116,14 @@ function push() {
   if (j !== lastIds && j !== '[]') { lastIds = j; A.onQueue(j); }
 }
 setInterval(push, 500);
+// Repeat one inside a song list: jump back just before the player moves on to the next song
+setInterval(() => {
+  if (!repeatOne || !ready || !p) return;
+  try {
+    const st = p.getPlayerState(), d = p.getDuration(), c = p.getCurrentTime();
+    if (st === 1 && d > 2 && c >= d - 0.6) p.seekTo(0, true);
+  } catch (_) {}
+}, 250);
 
 window.kp = {
   load(t) {
@@ -118,6 +131,7 @@ window.kp = {
     if (!apiReady) { want = t; return; }
     create(t);
   },
+  repeat(on) { repeatOne = !!on; },
   play() {
     if (!ready || !p || !p.playVideo) { wantPlay = true; return; }
     if (jumpTo > 0) { const i = jumpTo; jumpTo = 0; p.playVideoAt(i); } else p.playVideo();

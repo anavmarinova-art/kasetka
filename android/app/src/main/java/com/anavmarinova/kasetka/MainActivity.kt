@@ -59,7 +59,14 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(i: Intent?) {
         when (i?.action) {
-            Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.let { Store.pendingShare.value = it }
+            Intent.ACTION_SEND ->
+                if (i.type?.startsWith("audio/") == true)
+                    androidx.core.content.IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                        ?.let { Store.pendingAudio.value = listOf(it) }
+                else i.getStringExtra(Intent.EXTRA_TEXT)?.let { Store.pendingShare.value = it }
+            Intent.ACTION_SEND_MULTIPLE ->
+                androidx.core.content.IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                    ?.takeIf { it.isNotEmpty() }?.let { Store.pendingAudio.value = it.toList() }
             ACTION_PLAY_TAPE -> i.data?.lastPathSegment?.let { Store.pendingPlay.value = it }
         }
     }

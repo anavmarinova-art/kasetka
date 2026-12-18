@@ -117,6 +117,17 @@ object MediaHub {
     private var loadJob: Job? = null
 
     fun loadTape(ctx: Context, t: Tape, play: Boolean) {
+        appContext = ctx.applicationContext
+        LocalPlayer.repeatOne = Store.settings.value.repeatOne
+        if (!t.songs.isNullOrEmpty()) {
+            // Songs from the phone: played natively, the YouTube player rests
+            loadJob?.cancel(); js("stop()"); staleVid = null
+            Store.markStarted(t.id)
+            LocalPlayer.load(ctx, t, play)
+            if (play) startService(ctx)
+            return
+        }
+        LocalPlayer.stop()
         webView(ctx)
         Store.markStarted(t.id)
         ids = emptyList()
@@ -134,6 +145,7 @@ object MediaHub {
                 state.value = state.value.copy(error = "YouTube doesn't allow any song on this playlist to play inside other apps.")
             val o = JSONObject().apply {
                 put("play", play)
+                put("repeat", Store.settings.value.repeatOne)
                 put("index", if (songs.isNotEmpty() && t.resumeIndex >= songs.size) 0 else t.resumeIndex)
                 put("time", t.resumeTime.toDouble())
                 when {
@@ -149,17 +161,33 @@ object MediaHub {
         }
     }
 
-    fun play() { appContext?.let { startService(it) }; js("play()") }
-    fun pause() { savePosition(); js("pause()") }
+    private val local get() = LocalPlayer.active
+
+    fun play() { appContext?.let { startService(it) }; if (local) LocalPlayer.play() else js("play()") }
+    fun pause() { savePosition(); if (local) LocalPlayer.pause() else js("pause()") }
     fun toggle() { if (state.value.playing) pause() else play() }
-    fun next() { js("next()") }
-    fun prev() { js("prev()") }
-    fun seekBy(ms: Long) { js("seekBy(${ms / 1000.0})") }
-    fun seekTo(ms: Long) { js("seek(${ms / 1000.0})") }
-    fun skipTo(queueId: Long) { js("at($queueId)") }
+    fun next() { if (local) LocalPlayer.next() else js("next()") }
+    fun prev() { if (local) LocalPlayer.prev() else js("prev()") }
+    fun seekBy(ms: Long) { if (local) LocalPlayer.seekTo(positionNow() + ms) else js("seekBy(${ms / 1000.0})") }
+    fun seekTo(ms: Long) { if (local) LocalPlayer.seekTo(ms) else js("seek(${ms / 1000.0})") }
+    fun skipTo(queueId: Long) { if (local) LocalPlayer.skipTo(queueId) else js("at($queueId)") }
+
+    /** Repeat-one: the current song plays again and again until switched off. */
+    fun setRepeatOne(on: Boolean) { LocalPlayer.repeatOne = on; js("repeat($on)") }
+
+    /** Phone-songs player reports here. */
+    fun setLocalState(d: Deck) {
+        val prev = state.value
+        state.value = d.copy(error = prev.error)
+        if (prev.title != d.title || prev.playing != d.playing || prev.tapeId != d.tapeId) {
+            refreshWidget()
+            if (!d.playing || prev.title != d.title) savePosition()
+        }
+    }
 
     fun eject() {
         savePosition()
+        LocalPlayer.stop()
         js("stop()")
         state.value = state.value.copy(tapeId = null, playing = false)
         appContext?.let { it.stopService(Intent(it, PlayerService::class.java)) }
@@ -198,26 +226,27 @@ object MediaHub {
             }
             if (msg != null) main.post { state.value = state.value.copy(error = msg) }
         }
-        @JavascriptInterface fun onEnded() {
-            main.post {
-                val id = state.value.tapeId ?: return@post
-                Sfx.play(Sfx.Kind.CLUNK)
-                Store.saveResume(id, 0, 0f)          // rewound, ready for next time
-                val ctx = appContext ?: return@post
-                val shelf = Store.tapes.value
-                val i = shelf.indexOfFirst { it.id == id }
-                val next = if (Store.settings.value.autoNext && shelf.size > 1 && i >= 0) shelf[(i + 1) % shelf.size] else null
-                if (next != null) {
-                    // Flip to the next tape on the shelf, like a tape changer
-                    log("tape ended, playing next: ${next.name}")
-                    Store.setInserted(next.id)
-                    loadTape(ctx, next, play = true)
-                } else Store.tape(id)?.let { loadTape(ctx, it, play = false) }
-            }
-        }
+        @JavascriptInterface fun onEnded() { main.post { if (!LocalPlayer.active) tapeEnded() } }
+    }
+
+    /** A tape played to the end: rewind it, and (if on) flip to the next tape on the shelf. */
+    fun tapeEnded() {
+        val id = state.value.tapeId ?: return
+        Sfx.play(Sfx.Kind.CLUNK)
+        Store.saveResume(id, 0, 0f)          // rewound, ready for next time
+        val ctx = appContext ?: return
+        val shelf = Store.tapes.value
+        val i = shelf.indexOfFirst { it.id == id }
+        val next = if (Store.settings.value.autoNext && shelf.size > 1 && i >= 0) shelf[(i + 1) % shelf.size] else null
+        if (next != null) {
+            log("tape ended, playing next: ${next.name}")
+            Store.setInserted(next.id)
+            loadTape(ctx, next, play = true)
+        } else Store.tape(id)?.let { loadTape(ctx, it, play = false) }
     }
 
     private fun applyState(json: String) {
+        if (LocalPlayer.active) return
         val o = try { JSONObject(json) } catch (e: Exception) { return }
         val prev = state.value
         var vid = o.optString("videoId").ifEmpty { null }
@@ -250,6 +279,7 @@ object MediaHub {
     }
 
     private fun applyQueue(json: String) {
+        if (LocalPlayer.active) return
         ids = try { JSONArray(json).let { a -> (0 until a.length()).map { a.getString(it) } } } catch (e: Exception) { emptyList() }
         state.value = state.value.copy(queue = buildQueue())
         Titles.fetchMissing(ids) { state.value = state.value.copy(queue = buildQueue()) }

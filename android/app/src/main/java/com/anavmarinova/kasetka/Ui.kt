@@ -15,6 +15,8 @@ import android.util.LruCache
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
@@ -101,6 +103,7 @@ object Thumbs {
     suspend fun load(url: String): Bitmap? {
         cache.get(url)?.let { return it }
         val b = withContext(Dispatchers.IO) {
+            if (url.startsWith("file://")) return@withContext try { BitmapFactory.decodeFile(url.removePrefix("file://")) } catch (e: Exception) { null }
             try {
                 (URL(url).openConnection() as HttpURLConnection).run {
                     connectTimeout = 8000; readTimeout = 8000
@@ -117,6 +120,22 @@ object Thumbs {
 private fun rememberThumb(url: String?): Bitmap? {
     val st = produceState<Bitmap?>(null, url) { value = url?.let { Thumbs.load(it) } }
     return st.value
+}
+
+/** Copies picked/shared song files in and puts them on the shelf as one tape. */
+fun addPhoneSongs(ctx: Context, uris: List<Uri>, label: String? = null) {
+    if (uris.isEmpty()) return
+    Store.scope.launch {
+        toast(ctx, if (uris.size == 1) "Adding the song…" else "Adding ${uris.size} songs…")
+        val (songs, cover) = LocalSongs.import(ctx, uris)
+        if (songs.isEmpty()) { toast(ctx, "Couldn't read those files"); return@launch }
+        val name = label?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (songs.size == 1) songs[0].title else "My songs ${Store.tapes.value.count { it.songs != null } + 1}"
+        Store.add(Tape(id = "t" + System.currentTimeMillis(), name = name.take(40), songs = songs, cover = cover,
+            color = Store.nextColor(), count = songs.size))
+        Sfx.play(Sfx.Kind.CLUNK)
+        toast(ctx, "Tape on the shelf 📼 (${songs.size} song${if (songs.size > 1) "s" else ""})")
+    }
 }
 
 class Ctl(
@@ -204,6 +223,16 @@ fun KasetkaApp(act: MainActivity) {
     LaunchedEffect(pendingPlay) {
         pendingPlay?.let { id -> Store.pendingPlay.value = null; Store.tape(id)?.let { insert(it, true) } }
     }
+    val pendingAudio by Store.pendingAudio.collectAsState()
+    LaunchedEffect(pendingAudio) {
+        pendingAudio?.let { Store.pendingAudio.value = null; addPhoneSongs(ctx, it) }
+    }
+    val toggleRepeat = {
+        val on = !s.repeatOne
+        Store.setSettings(s.copy(repeatOne = on)); MediaHub.setRepeatOne(on)
+        Sfx.play(Sfx.Kind.CLICK); haptic()
+        toast(ctx, if (on) "🔂 Repeating this song" else "Repeat off")
+    }
     LaunchedEffect(pendingShare) {
         pendingShare?.let { Store.pendingShare.value = null; addDialog = AddState(null, it) }
     }
@@ -290,7 +319,8 @@ fun KasetkaApp(act: MainActivity) {
                         fmt(pos) + if (isActive && deck.duration > 0) " / " + fmt(deck.duration) else "",
                         landscape = cfg.screenWidthDp > cfg.screenHeightDp, ctl = ctl, forceCover = forceCover,
                         onTapes = { showTapes = true }, onTracks = { showTracks = true },
-                        onSettings = { showSettings = true }, onExit = { forceCover = false })
+                        onSettings = { showSettings = true }, onExit = { forceCover = false },
+                        repeat = s.repeatOne, onRepeat = toggleRepeat)
                 } else {
                     Column(Modifier.fillMaxSize()) {
                         TopBar(pal, onCover = { forceCover = true }, onSettings = { showSettings = true },
@@ -301,7 +331,8 @@ fun KasetkaApp(act: MainActivity) {
                         }
                         val deckUi: @Composable (Modifier) -> Unit = { m ->
                             DeckPanel(pal, skin, inserted, labelArt, progress, playing, fast,
-                                trk, title, fmt(pos), ctl, onTracks = { showTracks = true }, modifier = m, haptic = { haptic(it) })
+                                trk, title, fmt(pos), ctl, onTracks = { showTracks = true }, modifier = m, haptic = { haptic(it) },
+                                repeat = s.repeatOne, onRepeat = toggleRepeat)
                         }
                         if (cfg.screenWidthDp >= 760) {
                             Row(Modifier.fillMaxSize().padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
@@ -573,7 +604,7 @@ private fun VolumeWheel(pal: Pal, haptic: (Int) -> Unit) {
 @Composable
 private fun DeckPanel(pal: Pal, skin: Skin, tape: Tape?, art: Bitmap?, progress: Float, playing: Boolean, fast: Int,
                       trk: String, title: String, time: String, ctl: Ctl, onTracks: () -> Unit,
-                      modifier: Modifier, haptic: (Int) -> Unit) {
+                      modifier: Modifier, haptic: (Int) -> Unit, repeat: Boolean = false, onRepeat: () -> Unit = {}) {
     Column(modifier.clip(RoundedCornerShape(if (pal.round) 32.dp else 22.dp))
         .background(Brush.verticalGradient(listOf(pal.deckTop, pal.deckBottom))).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -582,6 +613,11 @@ private fun DeckPanel(pal: Pal, skin: Skin, tape: Tape?, art: Bitmap?, progress:
             Spacer(Modifier.width(6.dp))
             Text("STEREO CASSETTE DECK", Modifier.weight(1f), color = pal.keyInk.copy(alpha = 0.7f),
                 fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 2.sp, maxLines = 1)
+            Text(if (repeat) "🔂 1" else "🔁 1", Modifier.clip(RoundedCornerShape(8.dp))
+                .background(if (repeat) pal.accent else Color.Black.copy(alpha = 0.2f))
+                .clickable(onClick = onRepeat).padding(horizontal = 10.dp, vertical = 5.dp),
+                color = if (repeat) Color.White else pal.keyInk.copy(alpha = 0.8f), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+            Spacer(Modifier.width(8.dp))
             Text("≡ TRACKS", Modifier.clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.2f))
                 .clickable(onClick = onTracks).padding(horizontal = 10.dp, vertical = 5.dp),
                 color = pal.keyInk.copy(alpha = 0.8f), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 2.sp)
@@ -631,7 +667,8 @@ private fun DeckPanel(pal: Pal, skin: Skin, tape: Tape?, art: Bitmap?, progress:
 @Composable
 private fun CoverView(pal: Pal, skin: Skin, tape: Tape?, art: Bitmap?, progress: Float, playing: Boolean, fast: Int,
                       title: String, sub: String, trk: String, time: String, landscape: Boolean, ctl: Ctl,
-                      forceCover: Boolean, onTapes: () -> Unit, onTracks: () -> Unit, onSettings: () -> Unit, onExit: () -> Unit) {
+                      forceCover: Boolean, onTapes: () -> Unit, onTracks: () -> Unit, onSettings: () -> Unit, onExit: () -> Unit,
+                      repeat: Boolean = false, onRepeat: () -> Unit = {}) {
     val cassette: @Composable (Modifier) -> Unit = { m ->
         Box(m) {
             if (tape == null) Box(Modifier.fillMaxWidth().aspectRatio(300f / 190f).clip(RoundedCornerShape(16.dp))
@@ -674,6 +711,7 @@ private fun CoverView(pal: Pal, skin: Skin, tape: Tape?, art: Bitmap?, progress:
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Chip(pal, "📼 Tapes", onClick = onTapes)
             Chip(pal, "≡ Tracks", onClick = onTracks)
+            Chip(pal, if (repeat) "🔂 1" else "🔁 1", primary = repeat, onClick = onRepeat)
             Chip(pal, "⚙", onClick = onSettings)
             if (forceCover) Chip(pal, "⤒", onClick = onExit)
         }
@@ -709,7 +747,7 @@ private fun TrackList(pal: Pal, deck: Deck, tape: Tape?, isActive: Boolean, onDo
                 Text(if (deck.queue.isNotEmpty()) "${deck.queue.size} songs · " + (if (picking) "tick the songs you want" else "tap one to play it") else "",
                     color = pal.muted, fontSize = 12.sp)
             }
-            if (isActive && deck.queue.isNotEmpty())
+            if (isActive && deck.queue.isNotEmpty() && tape?.songs == null)
                 Chip(pal, if (picking) "Done" else "Pick songs", primary = picking) { picking = !picking; if (!picking) picked.clear() }
         }
         Spacer(Modifier.height(8.dp))
@@ -722,7 +760,8 @@ private fun TrackList(pal: Pal, deck: Deck, tape: Tape?, isActive: Boolean, onDo
             itemsIndexed(deck.queue, key = { _, q -> q.id }) { i, q ->
                 val now = q.id == deck.activeQueueId
                 val sel = q.mediaId != null && q.mediaId in picked
-                val thumb = rememberThumb(q.mediaId?.let { "https://i.ytimg.com/vi/$it/default.jpg" })
+                val thumb = rememberThumb(q.mediaId?.takeIf { tape?.songs == null }?.let { "https://i.ytimg.com/vi/$it/default.jpg" }
+                    ?: tape?.cover?.takeIf { it.startsWith("file://") })
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                     .background(if (now) pal.accent.copy(alpha = 0.2f) else Color.Transparent)
                     .clickable {
@@ -803,9 +842,12 @@ private fun AddTapeDialog(pal: Pal, st: AddState, onClose: () -> Unit) {
     }
     var name by remember { mutableStateOf(t?.name ?: "") }
     var err by remember { mutableStateOf<String?>(null) }
+    val pickSongs = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) { addPhoneSongs(ctx, uris, name); onClose() }
+    }
 
     fun save() {
-        if (t != null && t.videos != null && link.isBlank()) {
+        if (t != null && (t.videos != null || t.songs != null) && link.isBlank()) {
             Store.update(t.id) { it.copy(name = name.ifBlank { it.name }) }; onClose(); return
         }
         val p = parseLink(link)
@@ -837,7 +879,14 @@ private fun AddTapeDialog(pal: Pal, st: AddState, onClose: () -> Unit) {
         title = { Text(if (t == null) "New tape" else "Edit tape") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(link, { link = it; err = null }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                if (t == null) {
+                    Chip(pal, "🎵 Songs from my phone", primary = true, modifier = Modifier.fillMaxWidth()) {
+                        pickSongs.launch(arrayOf("audio/*"))
+                    }
+                    Text("Pick one or more song files (e.g. your AI songs) — they become one tape. Or paste a YouTube Music link:",
+                        color = pal.muted, fontSize = 12.sp)
+                }
+                if (t?.songs == null) OutlinedTextField(link, { link = it; err = null }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                     label = { Text("YouTube Music link") },
                     placeholder = { Text(if (t?.videos != null) "Mixtape — leave empty to keep" else "https://music.youtube.com/playlist?list=…") })
                 OutlinedTextField(name, { name = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
