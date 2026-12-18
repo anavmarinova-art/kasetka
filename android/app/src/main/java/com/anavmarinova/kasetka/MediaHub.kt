@@ -290,6 +290,8 @@ object MediaHub {
         QItem(i.toLong(), t?.first ?: "Song ${i + 1}", t?.second?.removeSuffix(" - Topic") ?: "", null, id)
     }
 
+    fun showError(msg: String) { state.value = state.value.copy(error = msg) }
+
     fun clearError() { state.value = state.value.copy(error = null) }
 
     fun refreshWidget() {

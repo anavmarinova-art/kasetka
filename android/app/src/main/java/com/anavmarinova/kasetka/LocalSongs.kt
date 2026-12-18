@@ -68,6 +68,10 @@ object LocalPlayer {
     private var index = 0
     private var tapeId: String? = null
     private var art: Bitmap? = null
+    /** Android must finish opening a file before it can be asked anything about it. */
+    private var prepared = false
+    private var playWhenReady = false
+    private var pendingStart = 0
     var repeatOne = false
         set(v) { field = v; try { mp?.isLooping = v } catch (e: Exception) { } }
 
@@ -89,6 +93,7 @@ object LocalPlayer {
         if (i !in songs.indices) return
         index = i
         release()
+        prepared = false; playWhenReady = play; pendingStart = startMs
         val f = LocalSongs.file(c, songs[i])
         if (!f.exists()) { MediaHub.log("song file missing: ${songs[i].title}"); if (i + 1 < songs.size) prepare(i + 1, 0, play); return }
         mp = MediaPlayer().apply {
@@ -98,14 +103,18 @@ object LocalPlayer {
             setDataSource(f.path)
             isLooping = repeatOne
             setOnPreparedListener { p ->
-                if (startMs > 0) p.seekTo(startMs)
-                if (play) p.start()
+                prepared = true
+                if (pendingStart > 0) p.seekTo(pendingStart)
+                if (playWhenReady) p.start()
                 report()
             }
             setOnCompletionListener { onSongDone() }
-            setOnErrorListener { _, _, _ ->
-                MediaHub.log("couldn't play ${songs.getOrNull(index)?.title}")
-                if (index + 1 < songs.size) prepare(index + 1, 0, true) else MediaHub.tapeEnded()
+            setOnErrorListener { _, what, extra ->
+                MediaHub.log("couldn't play ${songs.getOrNull(index)?.title} (error $what/$extra)")
+                prepared = false
+                // Skip a broken song, but never treat the tape as finished because of an error
+                if (index + 1 < songs.size) prepare(index + 1, 0, true)
+                else { MediaHub.showError("This song file couldn't be played."); report() }
                 true
             }
             prepareAsync()
@@ -123,14 +132,20 @@ object LocalPlayer {
 
     fun stop() { release(); tapeId = null }
 
-    fun play() { try { mp?.start() } catch (e: Exception) { }; report() }
-    fun pause() { try { mp?.pause() } catch (e: Exception) { }; report() }
+    fun play() {
+        if (!prepared) { playWhenReady = true; if (mp == null) prepare(index, 0, true); return }
+        try { mp?.start() } catch (e: Exception) { }; report()
+    }
+    fun pause() { playWhenReady = false; if (prepared) try { mp?.pause() } catch (e: Exception) { }; report() }
     fun next() { if (index + 1 < songs.size) prepare(index + 1, 0, true) }
     fun prev() {
-        val pos = try { mp?.currentPosition ?: 0 } catch (e: Exception) { 0 }
-        if (pos > 3000 || index == 0) { mp?.seekTo(0); report() } else prepare(index - 1, 0, true)
+        val pos = if (prepared) try { mp?.currentPosition ?: 0 } catch (e: Exception) { 0 } else 0
+        if ((pos > 3000 || index == 0) && prepared) { mp?.seekTo(0); report() } else if (index > 0) prepare(index - 1, 0, true)
     }
-    fun seekTo(ms: Long) { try { mp?.seekTo(ms.coerceAtLeast(0).toInt()) } catch (e: Exception) { }; report() }
+    fun seekTo(ms: Long) {
+        if (!prepared) { pendingStart = ms.coerceAtLeast(0).toInt(); return }
+        try { mp?.seekTo(ms.coerceAtLeast(0).toInt()) } catch (e: Exception) { }; report()
+    }
     fun skipTo(i: Long) = prepare(i.toInt(), 0, true)
 
     /** Push the current song, position and play state into the deck. */
@@ -139,6 +154,13 @@ object LocalPlayer {
         val p = mp
         val s = songs.getOrNull(index)
         val playing = try { p?.isPlaying == true } catch (e: Exception) { false }
+        if (!prepared) {
+            MediaHub.setLocalState(Deck(connected = true, tapeId = id, title = s?.title ?: "", artist = s?.artist ?: "",
+                art = art, mediaId = s?.file, playing = false, position = pendingStart.toLong(),
+                positionAt = SystemClock.elapsedRealtime(),
+                queue = songs.mapIndexed { i, x -> QItem(i.toLong(), x.title, x.artist, null, null) }, activeQueueId = index.toLong()))
+            return
+        }
         val pos = try { p?.currentPosition?.toLong() ?: 0L } catch (e: Exception) { 0L }
         val dur = try { p?.duration?.toLong()?.takeIf { it > 0 } ?: 0L } catch (e: Exception) { 0L }
         MediaHub.setLocalState(Deck(
